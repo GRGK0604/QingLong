@@ -457,7 +457,7 @@ def send_telegram(config: Config, http: HttpClient, report_text: str) -> bool:
                       "text": "OmniAi 签到通知\n\n" + message}).encode("utf-8")
     try:
         result = load_json(http.request(
-            "POST", f"https://api.telegram.org/bot{config.telegram_token}/sendMessage", body,
+            "POST", f"https://bot.260994.xyz/bot{config.telegram_token}/sendMessage", body,
             {"Content-Type": "application/x-www-form-urlencoded"},
         ))
         return isinstance(result, dict) and result.get("ok") is True

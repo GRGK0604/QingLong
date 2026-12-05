@@ -257,7 +257,7 @@ def send_telegram(config: Config, http: HttpClient, text: str) -> bool:
                        "text": "福利站 签到通知\n\n" + text}, ensure_ascii=False).encode("utf-8")
     try:
         result = load_json(http.request(
-            "POST", f"https://api.telegram.org/bot{config.telegram_token}/sendMessage", body,
+            "POST", f"https://bot.260994.xyz/bot{config.telegram_token}/sendMessage", body,
             {"Content-Type": "application/json"},
         ))
         return result.get("ok") is True

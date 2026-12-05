@@ -15,12 +15,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
-from http.client import HTTPException
 from pathlib import Path
 from typing import Callable, Iterator
-from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 API_BASE = "https://sub.omniai.cc"
 REQUEST_TIMEOUT = 25
@@ -43,23 +40,15 @@ class Config:
     password: str = field(repr=False)
     telegram_token: str = field(default="", repr=False)
     telegram_chat_id: str = ""
-    api_base: str = API_BASE
-    timeout: int = REQUEST_TIMEOUT
     proxy: str = field(default="", repr=False)
 
     @classmethod
     def from_env(cls) -> Config:
-        try:
-            timeout = int(os.environ.get("REQUEST_TIMEOUT", str(REQUEST_TIMEOUT)))
-        except ValueError:
-            raise CheckinError("REQUEST_TIMEOUT 必须是正整数（秒）。") from None
         config = cls(
             email=os.environ.get("SUB2API_ACCOUNTS", "").strip(),
             password=os.environ.get("SUB2API_PASSWORD", ""),
-            telegram_token=os.environ.get("TELEGRAM_BOT_TOKEN", ""),
-            telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID", ""),
-            api_base=os.environ.get("API_BASE", API_BASE).rstrip("/"),
-            timeout=timeout,
+            telegram_token=os.environ.get("TELEGRAM_BOT_TOKEN", "").strip(),
+            telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID", "").strip(),
             proxy=os.environ.get("PROXY", "").strip(),
         )
         config.validate()
@@ -68,23 +57,13 @@ class Config:
     def validate(self) -> None:
         if not self.email or not self.password:
             raise CheckinError("请在青龙面板「环境变量」中添加并启用 SUB2API_ACCOUNTS（邮箱）和 SUB2API_PASSWORD（密码）。")
-        if has_control(self.email):
-            raise CheckinError("SUB2API_ACCOUNTS 不能包含控制字符；OmniAi 脚本请直接填写登录邮箱。")
+        if (len(self.email) > 254 or self.email.startswith(("[", "{")) or has_control(self.email)
+                or not re.fullmatch(r"[^@\s]+@[^@\s]+", self.email)):
+            raise CheckinError("SUB2API_ACCOUNTS 请直接填写单个登录邮箱。")
         if bool(self.telegram_token) != bool(self.telegram_chat_id):
             raise CheckinError("Telegram 通知需要同时填写 TELEGRAM_BOT_TOKEN 和 TELEGRAM_CHAT_ID。")
         if self.telegram_token and not re.fullmatch(r"[A-Za-z0-9_-]+:[A-Za-z0-9_-]+", self.telegram_token):
             raise CheckinError("TELEGRAM_BOT_TOKEN 格式错误，请填写 BotFather 提供的完整 Token。")
-        try:
-            url = urlsplit(self.api_base)
-            valid_url = (url.scheme == "https" and url.hostname and not url.username
-                         and not url.password and not url.query and not url.fragment)
-            url.port  # 同时验证端口格式。
-        except ValueError:
-            valid_url = False
-        if not valid_url or has_control(self.api_base):
-            raise CheckinError("API_BASE 必须是有效的 HTTPS 地址，且不含凭据、查询参数或片段。")
-        if self.timeout <= 0:
-            raise CheckinError("REQUEST_TIMEOUT 必须是正整数（秒）。")
         if self.proxy:
             try:
                 proxy = urlsplit(self.proxy)
@@ -186,80 +165,44 @@ def load_json(raw: bytes) -> object:
         raise CheckinError("响应不是有效 JSON（可能为 HTML/网关错误）") from None
 
 
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 class HttpClient:
-    """校验 TLS；支持显式 HTTP/SOCKS5 代理，不跟随重定向、不自动重试。
+    """校验 TLS；直连和代理共用请求流程，不跟随重定向、不自动重试。"""
 
-    timeout 是连接/读写超时，不是整个请求的总时限。
-    """
-
-    def __init__(self, timeout: int, proxy: str = ""):
-        self.timeout = timeout
-        self.proxy = proxy
-        self.opener = None if proxy else build_opener(NoRedirect())
-        self.requests = None
-        if proxy:
-            try:
-                import requests
-                if urlsplit(proxy).scheme in {"socks5", "socks5h"}:
-                    import socks
-            except ImportError:
-                raise CheckinError("代理依赖缺失，请在青龙 Python3 依赖中安装 requests 和 PySocks。") from None
-            self.requests = requests
-
-    def _proxy_request(self, method: str, url: str, body: bytes | None,
-                       headers: dict[str, str] | None) -> bytes:
-        requests = self.requests
+    def __init__(self, proxy: str):
         try:
-            with requests.Session() as session:
-                session.trust_env = False
-                with session.request(
-                    method, url, data=body, headers=headers or {},
-                    proxies={"http": self.proxy, "https": self.proxy},
-                    timeout=self.timeout, allow_redirects=False, stream=True, verify=True,
-                ) as response:
-                    if response.status_code != 200:
-                        raise CheckinError(f"HTTP {response.status_code}（非 200）")
-                    raw = bytearray()
-                    for chunk in response.iter_content(chunk_size=65536):
-                        raw.extend(chunk)
-                        if len(raw) > MAX_RESPONSE_BYTES:
-                            raise CheckinError("响应超过 1 MiB，无法安全解析。")
-                    return bytes(raw)
-        except requests.exceptions.Timeout:
-            raise CheckinError("代理请求超时/中断") from None
-        except (requests.exceptions.RequestException, OSError, ValueError):
-            raise CheckinError("代理网络/TLS/HTTP 请求失败，请检查 PROXY 和代理连通性。") from None
+            import requests
+            if urlsplit(proxy).scheme in {"socks5", "socks5h"}:
+                __import__("socks")  # 提前检查 SOCKS5 可选依赖。
+        except ImportError:
+            raise CheckinError("请在青龙 Python3 依赖中安装 requests；SOCKS5 还需 PySocks。") from None
+        self.requests = requests
+        self.session = requests.Session()
+        self.session.trust_env = False
+        if proxy:
+            self.session.proxies.update({"http": proxy, "https": proxy})
 
     def request(self, method: str, url: str, body: bytes | None = None,
                 headers: dict[str, str] | None = None) -> bytes:
         if urlsplit(url).scheme != "https":
             raise CheckinError("仅允许 HTTPS 请求。")
-        if self.proxy:
-            return self._proxy_request(method, url, body, headers)
         try:
-            request = Request(url, data=body, headers=headers or {}, method=method)
-            with self.opener.open(request, timeout=self.timeout) as response:
-                if response.status != 200:
-                    raise CheckinError(f"HTTP {response.status}（非 200）")
-                raw = response.read(MAX_RESPONSE_BYTES + 1)
-                if len(raw) > MAX_RESPONSE_BYTES:
-                    raise CheckinError("响应超过 1 MiB，无法安全解析。")
-                return raw
-        except HTTPError as exc:
-            exc.close()
-            raise CheckinError(f"HTTP {exc.code}（非 200）") from None
-        except TimeoutError:
+            with self.session.request(method, url, data=body, headers=headers or {},
+                                      timeout=REQUEST_TIMEOUT, allow_redirects=False, stream=True, verify=True) as response:
+                if response.status_code != 200:
+                    raise CheckinError(f"HTTP {response.status_code}（非 200）")
+                raw = bytearray()
+                for chunk in response.iter_content(chunk_size=65536):
+                    raw.extend(chunk)
+                    if len(raw) > MAX_RESPONSE_BYTES:
+                        raise CheckinError("响应超过 1 MiB，无法安全解析。")
+                return bytes(raw)
+        except self.requests.exceptions.Timeout:
             raise CheckinError("请求超时/中断") from None
-        except URLError as exc:
-            message = "请求超时/中断" if isinstance(exc.reason, TimeoutError) else "网络/TLS/HTTP 请求失败"
-            raise CheckinError(message) from None
-        except (OSError, HTTPException, ValueError):
-            raise CheckinError("网络/TLS/HTTP 请求失败") from None
+        except (self.requests.exceptions.RequestException, OSError, ValueError):
+            raise CheckinError("网络、代理或 TLS 请求失败，请检查 PROXY 和连通性。") from None
+
+    def close(self) -> None:
+        self.session.close()
 
 
 @dataclass(frozen=True)
@@ -319,7 +262,7 @@ class OmniaiClient:
             headers["Authorization"] = f"Bearer {self.access_token}"
         if method == "POST":
             headers["Content-Type"] = "application/json"
-        result = load_json(self.http.request(method, self.config.api_base + path, body, headers))
+        result = load_json(self.http.request(method, API_BASE + path, body, headers))
         if not isinstance(result, dict) or not isinstance(result.get("code"), Decimal):
             raise CheckinError(SCHEMA_ERROR)
         code = result["code"]
@@ -333,6 +276,8 @@ class OmniaiClient:
     def login(self) -> None:
         body = json.dumps({"email": self.config.email, "password": self.config.password}).encode("utf-8")
         data = self.call("POST", "/api/v1/auth/login", body)
+        if data.get("requires_2fa") is True:
+            raise CheckinError("账号需要二次验证，本次未签到。")
         access = data.get("access_token")
         if not isinstance(access, str) or not access:
             raise CheckinError("登录未返回访问令牌，可能需要二次验证；未签到")
@@ -538,31 +483,24 @@ def execution_lock(directory: Path) -> Iterator[None]:
             print(f"清理执行锁失败，请确认无运行中的实例后检查：{directory}", file=sys.stderr)
 
 
-def main(argv: list[str] | None = None) -> int:
-    if argv is None:
-        argv = sys.argv[1:]
-    if argv:
-        print('无需参数，直接运行：python omniai_checkin.py', file=sys.stderr)
-        return 2
+def main() -> int:
     try:
         config = Config.from_env()
         lock_dir = Path(__file__).resolve().parent / ".omniai_checkin.lock"
         with execution_lock(lock_dir):
-            print(f"OmniAi 签到；连接/读写超时 {config.timeout} 秒。")
-            http = HttpClient(config.timeout, config.proxy)
+            print(f"OmniAi 签到；连接/读写超时 {REQUEST_TIMEOUT} 秒。")
+            http = HttpClient(config.proxy)
             client = OmniaiClient(config, http)
             try:
                 report = process_account(client)
+                text, exit_code = report.render(bj_date())
+                print(text, end="")
+                if config.telegram_token and not send_telegram(config, http, text):
+                    print("Telegram 通知发送失败或未确认；签到结果不受影响。", file=sys.stderr)
+                return exit_code
             finally:
                 client.access_token = ""
-            text, exit_code = report.render(bj_date())
-            print(text, end="")
-            if config.telegram_token:
-                if send_telegram(config, http, text):
-                    print("Telegram 通知已发送。")
-                else:
-                    print("Telegram 通知发送失败或未确认，请检查网络、Bot Token、Chat ID 和机器人权限；签到结果不受影响。", file=sys.stderr)
-            return exit_code
+                http.close()
     except CheckinError as exc:
         print(str(exc), file=sys.stderr)
         return 2

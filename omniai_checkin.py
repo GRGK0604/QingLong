@@ -45,6 +45,7 @@ class Config:
     telegram_chat_id: str = ""
     api_base: str = API_BASE
     timeout: int = REQUEST_TIMEOUT
+    proxy: str = field(default="", repr=False)
 
     @classmethod
     def from_env(cls) -> Config:
@@ -59,13 +60,13 @@ class Config:
             telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID", ""),
             api_base=os.environ.get("API_BASE", API_BASE).rstrip("/"),
             timeout=timeout,
+            proxy=os.environ.get("PROXY", "").strip(),
         )
         config.validate()
         return config
 
     def validate(self) -> None:
-        if (not self.email or not self.password or self.email == "填写你的账号"
-                or self.password == "填写你的密码"):
+        if not self.email or not self.password:
             raise CheckinError("请在青龙面板「环境变量」中添加并启用 OmniAi_EMAIL 和 OmniAi_PASSWORD。")
         if has_control(self.email):
             raise CheckinError("OmniAi_EMAIL 不能包含控制字符。")
@@ -84,6 +85,19 @@ class Config:
             raise CheckinError("API_BASE 必须是有效的 HTTPS 地址，且不含凭据、查询参数或片段。")
         if self.timeout <= 0:
             raise CheckinError("REQUEST_TIMEOUT 必须是正整数（秒）。")
+        if self.proxy:
+            try:
+                proxy = urlsplit(self.proxy)
+                valid_proxy = (proxy.scheme in {"http", "https", "socks5", "socks5h"}
+                               and proxy.hostname and proxy.port != 0
+                               and proxy.path in {"", "/"} and not proxy.query
+                               and not proxy.fragment
+                               and not any(char.isspace() for char in self.proxy)
+                               and not has_control(self.proxy))
+            except ValueError:
+                valid_proxy = False
+            if not valid_proxy:
+                raise CheckinError("PROXY 格式错误，请使用 http://主机:端口 或 socks5h://主机:端口，可包含用户名和密码。")
 
 
 def has_control(value: str) -> bool:
@@ -178,19 +192,55 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class HttpClient:
-    """系统 CA 校验；支持系统代理环境变量，不跟随重定向、不自动重试。
+    """校验 TLS；支持显式 HTTP/SOCKS5 代理，不跟随重定向、不自动重试。
 
-    timeout 使用 urllib 的连接/套接字超时语义，不是整个请求的总时限。
+    timeout 是连接/读写超时，不是整个请求的总时限。
     """
 
-    def __init__(self, timeout: int):
+    def __init__(self, timeout: int, proxy: str = ""):
         self.timeout = timeout
-        self.opener = build_opener(NoRedirect())
+        self.proxy = proxy
+        self.opener = None if proxy else build_opener(NoRedirect())
+        self.requests = None
+        if proxy:
+            try:
+                import requests
+                if urlsplit(proxy).scheme in {"socks5", "socks5h"}:
+                    import socks
+            except ImportError:
+                raise CheckinError("代理依赖缺失，请在青龙 Python3 依赖中安装 requests 和 PySocks。") from None
+            self.requests = requests
+
+    def _proxy_request(self, method: str, url: str, body: bytes | None,
+                       headers: dict[str, str] | None) -> bytes:
+        requests = self.requests
+        try:
+            with requests.Session() as session:
+                session.trust_env = False
+                with session.request(
+                    method, url, data=body, headers=headers or {},
+                    proxies={"http": self.proxy, "https": self.proxy},
+                    timeout=self.timeout, allow_redirects=False, stream=True, verify=True,
+                ) as response:
+                    if response.status_code != 200:
+                        raise CheckinError(f"HTTP {response.status_code}（非 200）")
+                    raw = bytearray()
+                    for chunk in response.iter_content(chunk_size=65536):
+                        raw.extend(chunk)
+                        if len(raw) > MAX_RESPONSE_BYTES:
+                            raise CheckinError("响应超过 1 MiB，无法安全解析。")
+                    return bytes(raw)
+        except requests.exceptions.Timeout:
+            raise CheckinError("代理请求超时/中断") from None
+        except (requests.exceptions.RequestException, OSError, ValueError):
+            raise CheckinError("代理网络/TLS/HTTP 请求失败，请检查 PROXY 和代理连通性。") from None
 
     def request(self, method: str, url: str, body: bytes | None = None,
                 headers: dict[str, str] | None = None) -> bytes:
         if urlsplit(url).scheme != "https":
             raise CheckinError("仅允许 HTTPS 请求。")
+        if self.proxy:
+            return self._proxy_request(method, url, body, headers)
         try:
             request = Request(url, data=body, headers=headers or {}, method=method)
             with self.opener.open(request, timeout=self.timeout) as response:
@@ -283,9 +333,9 @@ class OmniaiClient:
     def login(self) -> None:
         body = json.dumps({"email": self.config.email, "password": self.config.password}).encode("utf-8")
         data = self.call("POST", "/api/v1/auth/login", body)
-        access, refresh = data.get("access_token"), data.get("refresh_token")
-        if not isinstance(access, str) or not access or not isinstance(refresh, str) or not refresh:
-            raise CheckinError("登录未返回完整令牌，可能需要二次验证；未签到")
+        access = data.get("access_token")
+        if not isinstance(access, str) or not access:
+            raise CheckinError("登录未返回访问令牌，可能需要二次验证；未签到")
         if not re.fullmatch(r"[A-Za-z0-9._~+/=:-]+", access):
             raise CheckinError(SCHEMA_ERROR)
         self.access_token = access
@@ -382,8 +432,8 @@ def submit_and_verify(client: OmniaiClient, report: Report, today: Callable[[], 
         report.today = status.history_amount if status.history_amount is not None else post_amount
         if post_amount is not None:
             report.status = "签到成功"
-            report.ok = report.today is not None
-            if report.today is not None and post_amount != report.today:
+            report.ok = True
+            if post_amount != report.today:
                 report.ok = False
                 report.reasons.append("POST 金额与当日历史金额不一致")
         else:
@@ -454,7 +504,7 @@ def process_account(client: OmniaiClient, today: Callable[[], str] = bj_date) ->
 
 
 def send_telegram(config: Config, http: HttpClient, report_text: str) -> bool:
-    message = report_text.lstrip("\n").rstrip("\n")
+    message = report_text.strip("\n")
     encoded = message.encode("utf-8")
     if len(encoded) > 3500:
         message = encoded[:3500].decode("utf-8", errors="ignore") + "\n（内容过长，已截断）"
@@ -472,7 +522,7 @@ def send_telegram(config: Config, http: HttpClient, report_text: str) -> bool:
 
 @contextmanager
 def execution_lock(directory: Path) -> Iterator[None]:
-    # 与 Shell 版共用锁目录，避免两个版本同时操作同一账号。
+    # 防止定时任务和手动运行同时签到。
     try:
         directory.mkdir(mode=0o700)
     except OSError:
@@ -499,7 +549,7 @@ def main(argv: list[str] | None = None) -> int:
         lock_dir = Path(__file__).resolve().parent / ".omniai_checkin.lock"
         with execution_lock(lock_dir):
             print(f"OmniAi 签到；连接/读写超时 {config.timeout} 秒。")
-            http = HttpClient(config.timeout)
+            http = HttpClient(config.timeout, config.proxy)
             client = OmniaiClient(config, http)
             try:
                 report = process_account(client)

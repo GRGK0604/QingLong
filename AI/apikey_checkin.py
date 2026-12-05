@@ -52,17 +52,16 @@ class Settings:
     @classmethod
     def from_env(cls) -> Settings:
         raw_accounts = os.environ.get("SUB2API_ACCOUNTS", "").strip()
-        password = os.environ.get("PassWord", "")
+        password = os.environ.get("SUB2API_PASSWORD", "")
         try:
             if raw_accounts.startswith("["):
                 data = json.loads(raw_accounts)
             else:
-                data = [{"url": os.environ.get("SUB2API_URL", "").strip() or DEFAULT_URL,
-                         "email": raw_accounts}] if raw_accounts else []
+                data = [{"url": DEFAULT_URL, "email": raw_accounts}] if raw_accounts else []
         except (ValueError, RecursionError):
             raise CheckinError("SUB2API_ACCOUNTS 请直接填邮箱，多站点模式请填有效的 JSON 数组。") from None
         if not isinstance(data, list) or not data:
-            raise CheckinError("请配置 SUB2API_ACCOUNTS（邮箱）和 PassWord（密码），默认签到站点为 apikey.casa。")
+            raise CheckinError("请配置 SUB2API_ACCOUNTS（邮箱）和 SUB2API_PASSWORD（密码），签到站点为 apikey.casa。")
         accounts = []
         for index, item in enumerate(data, 1):
             if not isinstance(item, dict) or any(not isinstance(v, str) for v in item.values()):
@@ -73,10 +72,10 @@ class Settings:
                               item.get("email", "").strip(), item.get("password", password),
                               item.get("access_token", "").strip(), item.get("protocol", "auto"))
             if not valid_url(account.url, {"https"}, credentials=False):
-                raise CheckinError(f"第 {index} 个账号的站点地址无效，请在 SUB2API_URL 或 JSON 的 url 中填写 HTTPS 根地址。")
+                raise CheckinError(f"第 {index} 个账号的站点地址无效，请在 JSON 的 url 中填写 HTTPS 根地址。")
             if (not account.email or has_control(account.email)
                     or not (account.password or account.access_token)):
-                raise CheckinError(f"第 {index} 个账号缺少邮箱或凭据，请填写 SUB2API_ACCOUNTS 和 PassWord，或在 JSON 中配置 access_token。")
+                raise CheckinError(f"第 {index} 个账号缺少邮箱或凭据，请填写 SUB2API_ACCOUNTS 和 SUB2API_PASSWORD，或在 JSON 中配置 access_token。")
             if account.access_token and not re.fullmatch(r"[A-Za-z0-9._~+/=:-]+", account.access_token):
                 raise CheckinError(f"第 {index} 个账号的 access_token 格式错误，仅填写令牌本身。")
             if account.protocol not in {"auto", *STATUS_PATHS}:

@@ -54,8 +54,8 @@ class Config:
         except ValueError:
             raise CheckinError("REQUEST_TIMEOUT 必须是正整数（秒）。") from None
         config = cls(
-            email=os.environ.get("OmniAi_EMAIL", "").strip(),
-            password=os.environ.get("OmniAi_PASSWORD", ""),
+            email=os.environ.get("SUB2API_ACCOUNTS", "").strip(),
+            password=os.environ.get("PassWord", ""),
             telegram_token=os.environ.get("TELEGRAM_BOT_TOKEN", ""),
             telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID", ""),
             api_base=os.environ.get("API_BASE", API_BASE).rstrip("/"),
@@ -67,9 +67,9 @@ class Config:
 
     def validate(self) -> None:
         if not self.email or not self.password:
-            raise CheckinError("请在青龙面板「环境变量」中添加并启用 OmniAi_EMAIL 和 OmniAi_PASSWORD。")
+            raise CheckinError("请在青龙面板「环境变量」中添加并启用 SUB2API_ACCOUNTS（邮箱）和 PassWord（密码）。")
         if has_control(self.email):
-            raise CheckinError("OmniAi_EMAIL 不能包含控制字符。")
+            raise CheckinError("SUB2API_ACCOUNTS 不能包含控制字符；OmniAi 脚本请直接填写登录邮箱。")
         if bool(self.telegram_token) != bool(self.telegram_chat_id):
             raise CheckinError("Telegram 通知需要同时填写 TELEGRAM_BOT_TOKEN 和 TELEGRAM_CHAT_ID。")
         if self.telegram_token and not re.fullmatch(r"[A-Za-z0-9_-]+:[A-Za-z0-9_-]+", self.telegram_token):

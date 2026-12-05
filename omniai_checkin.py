@@ -1,25 +1,7 @@
 #!/usr/bin/env python3
-"""OmniAi 签到（青龙面板单账号版）。Python 3.10+，仅使用标准库。
-
+"""
 cron: 0 9 * * *
 new Env('OmniAi 签到');
-
-青龙面板使用说明：
-1. 上传本脚本，在「环境变量」中添加并启用以下两个变量：
-   ACCOUNT_EMAIL：登录邮箱（必填）。
-   ACCOUNT_PASSWORD：登录密码（必填，原样填写，不额外加引号）。
-2. 定时任务名称：OmniAi 签到
-   命令：task omniai_checkin.py
-   定时规则：0 9 * * *（每天 09:00，以青龙面板时区为准）。
-   文件头提供 cron 识别标记；手动上传后如未生成任务，请按上述信息创建。
-3. 可选环境变量：
-   API_BASE：接口地址，默认 https://sub.omniai.cc。
-   REQUEST_TIMEOUT：单次连接/读写超时秒数，默认 25。
-   TELEGRAM_BOT_TOKEN、TELEGRAM_CHAT_ID：同时配置才启用 Telegram 通知。
-
-本脚本每次运行执行一次签到，由青龙调度，无需安装额外 Python 依赖。
-本地运行：python omniai_checkin.py
-退出码：0=已核实签到成功，1=签到失败或待确认，2=配置/本地运行错误。
 """
 
 from __future__ import annotations
@@ -40,7 +22,6 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-# 账号密码和可选通知配置均从青龙环境变量读取。
 API_BASE = "https://sub.omniai.cc"
 REQUEST_TIMEOUT = 25
 
@@ -72,8 +53,8 @@ class Config:
         except ValueError:
             raise CheckinError("REQUEST_TIMEOUT 必须是正整数（秒）。") from None
         config = cls(
-            email=os.environ.get("ACCOUNT_EMAIL", "").strip(),
-            password=os.environ.get("ACCOUNT_PASSWORD", ""),
+            email=os.environ.get("OmniAi_EMAIL", "").strip(),
+            password=os.environ.get("OmniAi_PASSWORD", ""),
             telegram_token=os.environ.get("TELEGRAM_BOT_TOKEN", ""),
             telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID", ""),
             api_base=os.environ.get("API_BASE", API_BASE).rstrip("/"),
@@ -85,9 +66,9 @@ class Config:
     def validate(self) -> None:
         if (not self.email or not self.password or self.email == "填写你的账号"
                 or self.password == "填写你的密码"):
-            raise CheckinError("请在青龙面板「环境变量」中添加并启用 ACCOUNT_EMAIL 和 ACCOUNT_PASSWORD。")
+            raise CheckinError("请在青龙面板「环境变量」中添加并启用 OmniAi_EMAIL 和 OmniAi_PASSWORD。")
         if has_control(self.email):
-            raise CheckinError("ACCOUNT_EMAIL 不能包含控制字符。")
+            raise CheckinError("OmniAi_EMAIL 不能包含控制字符。")
         if bool(self.telegram_token) != bool(self.telegram_chat_id):
             raise CheckinError("Telegram 通知需要同时填写 TELEGRAM_BOT_TOKEN 和 TELEGRAM_CHAT_ID。")
         if self.telegram_token and not re.fullmatch(r"[A-Za-z0-9_-]+:[A-Za-z0-9_-]+", self.telegram_token):
